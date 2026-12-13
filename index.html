@@ -2,6 +2,7 @@
   SCAN LJK UJIAN — Aplikasi Satu File (HTML + CSS + JS Module)
   Backend: Firebase (Firestore + Authentication) | PWA 1 File
   Project: koreksi-v2-5b4bc
+  v2: Identitas OMR (No. Peserta + Mata Pelajaran) dibaca otomatis dari LJK
   ============================================================ -->
 <!DOCTYPE html>
 <html lang="id">
@@ -1636,6 +1637,17 @@
   #ljkApp .active-row { flex-direction: column; align-items: flex-start; }
   #ljkApp .status-chip span { display: none; }
 }
+
+/* ===================== IDENTITAS LJK (OTOMATIS) ===================== */
+#ljkApp .ident-box { border: 1.5px solid #A7F3D0; background: #ECFDF5; border-radius: 14px; padding: 10px 14px; margin-bottom: 10px; font-size: 12px; color: var(--ink); }
+#ljkApp .ident-box.bad { border-color: #FDE68A; background: #FFFBEB; }
+#ljkApp .ident-box .id-tag { display: flex; align-items: center; gap: 6px; font-size: 10.5px; font-weight: 800; letter-spacing: .04em; color: #047857; margin-bottom: 6px; }
+#ljkApp .ident-box.bad .id-tag { color: #B45309; }
+#ljkApp .ident-box .id-row { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin: 2px 0; }
+#ljkApp .ident-box .id-row > span { min-width: 104px; color: var(--muted); font-weight: 600; }
+#ljkApp .ident-box code { background: rgba(255,255,255,.75); border: 1px solid var(--line); padding: 1px 7px; border-radius: 7px; font-size: 12px; letter-spacing: 1.5px; font-weight: 700; }
+#ljkApp .omr-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+#ljkApp code.np { background: var(--pill); padding: 2px 8px; border-radius: 8px; font-size: 12px; letter-spacing: 1px; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -1882,7 +1894,9 @@ const ICONS = {
   'arrow-down': '<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>',
   'shield-check': '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/>',
   'mail': '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
-  'database': '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>'
+  'database': '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
+  'volume-2': '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  'volume-x': '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>'
 };
 
 function ic(name, size = 18) {
@@ -1963,7 +1977,8 @@ const DEFAULT_SETTINGS = {
   kota: 'Sukabumi',
   kepala_sekolah: 'H. Drs. Ahmad Suryana, M.Pd.',
   nip_kepala: '196805141994121002',
-  kkm_default: 76
+  kkm_default: 76,
+  ljk_no_digits: 10
 };
 
 const S = {
@@ -2001,9 +2016,7 @@ const S = {
       rows: 10,
       maxPg: 50,
       opsi: 5,
-      zoom: 100,
-      esaiOn: false,
-      esaiCount: 5
+      zoom: 100
     },
     setTab: 'tampilan',
     kopDraft: null,
@@ -2231,6 +2244,7 @@ function decorate() {
       s.kelas = m?.nama || '';
     }
     s.kelas = String(s.kelas || '').trim();
+    s.no_peserta = String(s.no_peserta || '').trim();
   });
   S.data.jadwal.forEach(j => {
     if (!Array.isArray(j.kelas_list)) {
@@ -2406,6 +2420,282 @@ const kunciOf = jid => D().jadwal.find(j => j.id === jid)?.kunci || [];
 const kkmOf = j => j.kkm ?? D().settings.kkm_default ?? 76;
 const examLabel = j => j ? `${j.nama_ujian}${j.kode_paket ? ` (${j.kode_paket})` : ''}` : '-';
 
+/* ===================== IDENTITAS OMR: NOMOR PESERTA & MATA PELAJARAN ===================== */
+/* Koordinat (mm, sistem 210 x 297) TERKUNCI agar posisi bulatan identik antara hasil cetak & pembacaan scanner. */
+const OMR = { Y0: 76.3, DY: 5.0, R: 2.3, DX: 5.6, RIGHT: 190, LEFT: 22, PERCOL: 10, MAXMAPEL: 30, SAMPLE: 1.0, MIN_DIGITS: 2, MAX_DIGITS: 12 };
+
+const ljkDigits = () => {
+  const n = Math.round(Number(D().settings.ljk_no_digits));
+  if (!n) return 10;
+  return Math.max(OMR.MIN_DIGITS, Math.min(OMR.MAX_DIGITS, n));
+};
+
+/* Normalisasi No. Peserta: hanya angka, panjang <= jumlah digit pengaturan, di-pad 0 di kiri. Tidak valid -> '' */
+const noPesKey = v => {
+  const s = String(v ?? '').trim();
+  if (!s || !/^\d+$/.test(s)) return '';
+  const n = ljkDigits();
+  return s.length <= n ? s.padStart(n, '0') : '';
+};
+
+/* Urutan mapel pada LJK: berdasarkan waktu dibuat (stabil; tidak bergeser saat mapel baru ditambahkan) */
+const omrMapelList = () => D().mapel.slice().sort((a, b) =>
+  String(a.created_at || '').localeCompare(String(b.created_at || '')) ||
+  String(a.nama || '').localeCompare(String(b.nama || ''), 'id', { numeric: true }) ||
+  String(a.id).localeCompare(String(b.id)));
+const omrMapelUsed = () => omrMapelList().slice(0, OMR.MAXMAPEL);
+
+function omrGeom() {
+  const n = ljkDigits();
+  const list = omrMapelUsed();
+  const digZoneW = Math.max(n * OMR.DX + 7, 38);            // lebar zona nomor peserta (minimal 36 mm agar judul muat)
+  const zoneLeft = OMR.RIGHT - digZoneW;                     // batas kiri zona nomor peserta
+  const gx0 = zoneLeft + 5 + (digZoneW - 7 - n * OMR.DX) / 2; // tepi kiri grid digit (ditengahkan di zona)
+  const nc = Math.max(1, Math.ceil(list.length / OMR.PERCOL));
+  const zoneW = zoneLeft - 1.5 - OMR.LEFT;
+  const colW = zoneW / nc;
+  return {
+    n, gx0, zoneLeft, digZoneW, list, nc, zoneW, colW,
+    digX: c => gx0 + OMR.DX * (c + 0.5),
+    digY: r => OMR.Y0 + OMR.DY * r,
+    mapX: i => OMR.LEFT + colW * Math.floor(i / OMR.PERCOL) + 2.8,
+    mapY: i => OMR.Y0 + OMR.DY * (i % OMR.PERCOL)
+  };
+}
+
+function fillRatio(bin, cxmm, cymm, Rmm) {
+  /* Bulatan identitas berukuran kecil: jendela sampel kecil + pencarian offset terbaik (±0,5 mm) agar toleran terhadap
+     pergeseran foto, sementara cincin cetak tidak ikut terhitung selama jendela tidak menyentuh garis cincin. */
+  const R = Math.max(2, Math.round(Rmm * G.S)), offs = [];
+  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) if (dx * dx + dy * dy <= R * R) offs.push([dx, dy]);
+  const cx = Math.round(cxmm * G.S), cy = Math.round(cymm * G.S);
+  let best = 0;
+  for (const sy of [-2, -1, 0, 1, 2]) for (const sx of [-2, -1, 0, 1, 2]) {
+    let c = 0;
+    for (const [dx, dy] of offs) {
+      const x = cx + sx + dx, y = cy + sy + dy;
+      if (x >= 0 && y >= 0 && x < G.W && y < G.H && bin[y * G.W + x]) c++;
+    }
+    best = Math.max(best, c / offs.length);
+  }
+  return best;
+}
+
+/* -1 = kosong, -2 = lebih dari satu terisi, >=0 = indeks bulatan terisi */
+function pickMark(vals) {
+  if (!vals.length) return -1;
+  const mx = Math.max(...vals);
+  if (mx < 0.35) return -1;
+  const hits = vals.map((v, i) => v >= Math.max(0.35, mx * 0.72) ? i : -1).filter(i => i >= 0);
+  return hits.length > 1 ? -2 : hits[0];
+}
+
+function readIdentity(bin) {
+  const g = omrGeom(), digits = [], marks = [];
+  for (let c = 0; c < g.n; c++) {
+    const col = [];
+    for (let r = 0; r < 10; r++) col.push(fillRatio(bin, g.digX(c), g.digY(r), OMR.SAMPLE));
+    const p = pickMark(col);
+    if (p === -1) digits.push('');
+    else if (p === -2) digits.push('*');
+    else { digits.push(String(p)); marks.push({ x: g.digX(c), y: g.digY(p) }); }
+  }
+  let mapelIdx = -1;
+  if (g.list.length) {
+    mapelIdx = pickMark(g.list.map((m, i) => fillRatio(bin, g.mapX(i), g.mapY(i), OMR.SAMPLE)));
+    if (mapelIdx >= 0) marks.push({ x: g.mapX(mapelIdx), y: g.mapY(mapelIdx) });
+  }
+  return { digits, mapelIdx, marks };
+}
+
+function matchSiswaByDigits(digits) {
+  const n = digits.length, isD = d => /^\d$/.test(d);
+  const known = digits.filter(isD).length;
+  if (!known) return { siswa: null, known, exact: false };
+  const pool = D().siswa.filter(s => s.aktif !== false && noPesKey(s.no_peserta));
+  const hits = pool.filter(s => { const k = noPesKey(s.no_peserta); return digits.every((d, i) => !isD(d) || k[i] === d); });
+  if (known === n) return { siswa: hits[0] || null, known, exact: true };
+  if (known >= Math.ceil(n * 0.6) && hits.length === 1) return { siswa: hits[0], known, exact: false };
+  return { siswa: null, known, exact: false };
+}
+
+function resolvePaket(mapel, siswa) {
+  const nm = String(mapel.nama || '').trim().toLowerCase();
+  const cands = visJadwal().filter(j => String(j.nama_ujian || '').trim().toLowerCase() === nm && (j.status !== 'selesai' || j.id === S.ui.scanJ));
+  if (!cands.length) return null;
+  const kls = siswa ? String(siswa.kelas || '').trim().toUpperCase() : '';
+  const byCls = kls ? cands.filter(j => (j.kelas_list || []).some(k => String(k).trim().toUpperCase() === kls)) : [];
+  const pool = byCls.length ? byCls : cands;
+  return pool.find(j => j.id === S.ui.scanJ) || pool[0];
+}
+
+function identifyFromSheet(idr) {
+  const n = ljkDigits(), warn = [], list = omrMapelUsed();
+  const mapel = idr.mapelIdx >= 0 ? list[idr.mapelIdx] : null;
+  if (!list.length) warn.push('Belum ada data mata pelajaran, sehingga mapel pada LJK tidak dapat dikenali. Pilih paket ujian secara manual.');
+  else if (idr.mapelIdx === -2) warn.push('Bulatan mata pelajaran pada LJK terbaca lebih dari satu. Pilih paket ujian secara manual.');
+  else if (idr.mapelIdx === -1) warn.push('Bulatan mata pelajaran pada LJK belum dihitamkan. Pilih paket ujian secara manual.');
+
+  const m = matchSiswaByDigits(idr.digits);
+  const digitsText = idr.digits.map(d => d === '' ? '_' : d).join('');
+  const siswa = m.siswa;
+  if (!siswa) {
+    if (!m.known) warn.push('Nomor peserta pada LJK belum dihitamkan. Pilih siswa secara manual.');
+    else if (m.known < n) warn.push(`Nomor peserta terbaca sebagian (${digitsText}). Pilih siswa secara manual.`);
+    else warn.push(`Nomor peserta ${digitsText} tidak ditemukan pada data peserta aktif. Pilih siswa secara manual.`);
+  } else if (!m.exact) {
+    warn.push(`Sebagian kolom nomor peserta tidak jelas (${digitsText}); siswa dicocokkan dari digit yang terbaca. Mohon diverifikasi.`);
+  }
+
+  const paket = mapel ? resolvePaket(mapel, siswa) : null;
+  if (mapel && !paket) warn.push(`Tidak ada paket ujian aktif untuk mata pelajaran “${mapel.nama}”. Pilih paket secara manual.`);
+  let eligible = true;
+  if (siswa && paket && !pesertaJadwal(paket).some(s => s.id === siswa.id)) {
+    eligible = false;
+    warn.push(`Kelas ${siswa.kelas} (${siswa.nama}) tidak terdaftar pada paket “${examLabel(paket)}”. Periksa pilihan siswa / paket.`);
+  }
+  const ok = Boolean(siswa && paket && eligible);
+  return {
+    ok, siswa, mapel, paket, warn,
+    info: {
+      ok, digitsText, warn,
+      siswaNama: siswa ? siswa.nama : '',
+      siswaKelas: siswa ? siswa.kelas : '',
+      mapelNama: mapel ? mapel.nama : '',
+      marks: idr.marks
+    }
+  };
+}
+
+function identBoxHTML(r, j) {
+  const id = r.ident;
+  if (!id) return '';
+  const mism = j && id.mapelNama && String(j.nama_ujian || '').trim().toLowerCase() !== id.mapelNama.trim().toLowerCase();
+  return `<div class="ident-box ${id.ok ? '' : 'bad'}">
+    <div class="id-tag">${ic(id.ok ? 'check-circle' : 'alert-triangle', 14)} IDENTITAS TERBACA DARI LJK ${id.ok ? '(OTOMATIS)' : '(PERLU DICEK)'}</div>
+    <div class="id-row"><span>No. Peserta</span><code>${esc(id.digitsText)}</code> ${id.siswaNama ? `→ <b>${esc(id.siswaNama)}</b> (Kelas ${esc(id.siswaKelas)})` : '<i style="color:#B45309">tidak dikenali</i>'}</div>
+    <div class="id-row"><span>Mata Pelajaran</span>${id.mapelNama ? `<b>${esc(id.mapelNama)}</b>` : '<i style="color:#B45309">tidak terbaca</i>'}${mism ? ` <span class="bdg r" style="min-width:0">Paket terpilih berbeda</span>` : ''}</div>
+    <small style="display:block;margin-top:6px;color:var(--muted)">Jika ada kekeliruan, ubah <b>Paket Ujian</b> / <b>Siswa Peserta</b> pada panel filter di atas secara manual.</small>
+  </div>`;
+}
+
+/* Kartu pengaturan jumlah digit No. Peserta + daftar mapel yang tercetak di LJK */
+function omrSettingsCard() {
+  const all = omrMapelList(), n = ljkDigits();
+  const bad = D().siswa.filter(s => s.no_peserta && !noPesKey(s.no_peserta)).length;
+  const cap = Math.pow(10, n), totS = D().siswa.length;
+  const capWarn = cap < totS
+    ? `<div class="warn" style="margin-top:8px"><b>${n} digit hanya menyediakan ${cap.toLocaleString('id-ID')} nomor unik</b>, sedangkan jumlah peserta ${totS.toLocaleString('id-ID')}. Tambah jumlah digit agar setiap peserta dapat memiliki nomor yang berbeda.</div>`
+    : (cap < totS * 3 ? `<div class="info" style="margin-top:8px">${n} digit menyediakan ${cap.toLocaleString('id-ID')} nomor unik untuk ${totS.toLocaleString('id-ID')} peserta — cukup, namun pertimbangkan menambah digit agar nomor tidak mudah bertabrakan.</div>` : '');
+  return `<div class="card" style="margin-bottom:18px">
+    <h3>3. Isian No. Peserta & Mata Pelajaran pada LJK (Dibaca Otomatis Saat Scan)</h3>
+    <p style="font-size:12px;color:var(--muted);margin-bottom:12px">Peserta menghitamkan bulatan <b>No. Peserta</b> (ukuran bulatan sama dengan pilihan ganda) dan <b>Mata Pelajaran</b> pada LJK seperti mengisi jawaban. Saat discan, paket ujian dan nama siswa terisi otomatis. Nama lengkap, NIS, dan kelas/ruang tetap ditulis manual.</p>
+    <div class="fg">
+      <label class="f"><span>Jumlah Digit No. Peserta (2 – 12)</span>
+        <input class="inp" type="number" min="2" max="12" step="1" name="ljk_no_digits" value="${n}" required>
+      </label>
+      <div class="f"><span>Contoh Bentuk No. Peserta</span><div style="padding-top:6px"><code class="np">${'1234567890123'.slice(0, n)}</code></div></div>
+    </div>
+    ${capWarn}
+    <div class="warn" style="margin-top:8px">Mengubah jumlah digit akan menggeser posisi bulatan pada LJK. <b>LJK yang sudah dicetak dengan jumlah digit lama tidak dapat dibaca otomatis</b> — cetak ulang template setelah menyimpan. ${bad ? `<br><b>${bad} peserta</b> memiliki No. Peserta yang melebihi ${n} digit/tidak valid; perbaiki di menu Peserta & Kelas.` : ''}</div>
+    <b style="font-size:12.5px;display:block;margin-top:8px">Mata pelajaran yang tercetak pada LJK (${Math.min(all.length, OMR.MAXMAPEL)} dari ${all.length})</b>
+    <small style="color:var(--muted)">Diambil otomatis dari Korektor & Mapel → Mata Pelajaran & KKM (maks. ${OMR.MAXMAPEL}). Jangan menghapus mapel setelah LJK dicetak karena urutan bulatan dapat bergeser.</small>
+    <div class="omr-chips">${all.length ? all.map((m, i) => `<span class="bdg ${i >= OMR.MAXMAPEL ? 'r' : 'c'}" title="${i >= OMR.MAXMAPEL ? 'Tidak muat pada LJK' : ''}">${i + 1}. ${esc(m.nama)}</span>`).join('') : '<small style="color:var(--muted)">Belum ada mata pelajaran.</small>'}</div>
+  </div>`;
+}
+
+function mapelLjkNote() {
+  const tot = D().mapel.length;
+  const over = tot > OMR.MAXMAPEL ? `<div class="warn">Terdapat ${tot} mata pelajaran, sedangkan LJK hanya memuat ${OMR.MAXMAPEL} bulatan mapel. Mapel ke-${OMR.MAXMAPEL + 1} dan seterusnya tidak dapat dipilih pada LJK.</div>` : '';
+  return `<div class="info" style="margin-bottom:12px">Daftar mata pelajaran ini otomatis tercetak sebagai bulatan pilihan pada <b>LJK Universal (A4)</b> dan dibaca otomatis saat scan. Hindari menghapus mapel setelah LJK dicetak.</div>${over}`;
+}
+
+function noPesBanner() {
+  const miss = D().siswa.filter(s => s.aktif !== false && !noPesKey(s.no_peserta)).length;
+  if (!miss) return '';
+  return `<div class="warn" style="margin-bottom:12px">${miss} peserta aktif belum memiliki No. Peserta yang valid (${ljkDigits()} digit). Mereka tidak dapat dikenali otomatis saat scan LJK.${isAdmin() ? ' Gunakan tombol <b>Isi Otomatis No. Peserta</b>.' : ''}</div>`;
+}
+
+function siswaTemplateCsv() {
+  const n = ljkDigits();
+  return 'nis;nisn;nama;kelas;jenis_kelamin;no_peserta\n'
+    + `252609001;0081234501;Ahmad Fauzan;9A;L;${'1'.padStart(n, '0')}\n`
+    + `252609002;0081234502;Siti Nurhaliza;9A;P;${'2'.padStart(n, '0')}\n`;
+}
+
+async function autoFillNoPeserta() {
+  const n = ljkDigits();
+  const used = new Set(D().siswa.map(s => noPesKey(s.no_peserta)).filter(Boolean));
+  const targets = D().siswa.filter(s => !noPesKey(s.no_peserta))
+    .sort((a, b) => (a.kelas || '').localeCompare(b.kelas || '', 'id', { numeric: true }) || String(a.nama || '').localeCompare(String(b.nama || '')));
+  if (!targets.length) return toast('Semua peserta sudah memiliki No. Peserta yang valid.');
+  if (used.size + targets.length > Math.pow(10, n)) return toast(`Jumlah digit (${n}) hanya menyediakan ${Math.pow(10, n)} nomor unik, tidak cukup untuk ${used.size + targets.length} peserta. Tambah jumlah digit di Pengaturan.`, 'err', 6500);
+  const okc = await confirmBox(`${targets.length} peserta belum memiliki No. Peserta (${n} digit). Isi otomatis? Nomor diambil dari angka NIS (${n} digit terakhir, ditambah angka 0 di depan bila kurang). Bila bentrok atau NIS bukan angka, dibuatkan nomor urut baru.`, 'Ya, Isi Otomatis');
+  if (!okc) return;
+  let seq = 1;
+  const nextSeq = () => { let k; do { k = String(seq++).padStart(n, '0'); } while (used.has(k)); return k; };
+  const plan = targets.map(s => {
+    const digits = String(s.nis || '').replace(/\D/g, '');
+    let k = digits ? digits.slice(-n).padStart(n, '0') : '';
+    if (!k || used.has(k)) k = nextSeq();
+    used.add(k);
+    return { id: s.id, k };
+  });
+  const ok = await guard(async () => {
+    for (let i = 0; i < plan.length; i += 25) {
+      await Promise.all(plan.slice(i, i + 25).map(p => dbUpdate('siswa', p.id, { no_peserta: p.k })));
+    }
+    await reload(['siswa']);
+    return true;
+  }, `Mengisi ${plan.length} No. Peserta…`);
+  if (ok) { toast(`${plan.length} No. Peserta berhasil diisi`); renderView(); }
+}
+
+function printNoPesertaList() {
+  const f = S.ui.kelasF;
+  const rows = D().siswa.filter(s => s.aktif !== false && (!f || s.kelas === f))
+    .sort((a, b) => (a.kelas || '').localeCompare(b.kelas || '', 'id', { numeric: true }) || String(a.nama || '').localeCompare(String(b.nama || '')));
+  if (!rows.length) return toast('Tidak ada data peserta untuk dicetak', 'err');
+  const body = `<h3 style="text-align:center;margin:0 0 4px">DAFTAR NOMOR PESERTA UJIAN${f ? ' — KELAS ' + esc(f) : ''}</h3>
+    <p style="text-align:center;margin:0 0 10px;font-size:11px">Hitamkan angka ini pada kolom “Nomor Peserta” di LJK (${ljkDigits()} digit)</p>
+    <table><thead><tr><th>No</th><th>Kelas</th><th>Nama Peserta</th><th>NIS</th><th>No. Peserta</th></tr></thead><tbody>
+    ${rows.map((s, i) => `<tr><td style="text-align:center">${i + 1}</td><td style="text-align:center">${esc(s.kelas)}</td><td>${esc(s.nama)}</td><td>${esc(s.nis)}</td><td class="np">${esc(noPesKey(s.no_peserta) || '—')}</td></tr>`).join('')}
+    </tbody></table>`;
+  printHTML('Daftar Nomor Peserta', body, 'td.np{font-family:monospace;font-size:14px;letter-spacing:2px;text-align:center;font-weight:bold}');
+}
+
+/* ===================== SUARA NOTIFIKASI SCAN ===================== */
+const SND = { ctx: null, on: true };
+try { SND.on = localStorage.getItem('ljk_sound') !== '0'; } catch (e) { }
+function sndCtx() {
+  try {
+    if (!SND.ctx) SND.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (SND.ctx.state === 'suspended') SND.ctx.resume();
+  } catch (e) { }
+  return SND.ctx;
+}
+function playScanSound(ok) {
+  if (!SND.on) return;
+  const ctx = sndCtx();
+  if (ctx) {
+    try {
+      const t0 = ctx.currentTime + 0.02;
+      const beep = (f, s, d, type, v) => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = type; o.frequency.value = f;
+        g.gain.setValueAtTime(0.0001, t0 + s);
+        g.gain.exponentialRampToValueAtTime(v, t0 + s + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.0001, t0 + s + d);
+        o.connect(g); g.connect(ctx.destination);
+        o.start(t0 + s); o.stop(t0 + s + d + 0.03);
+      };
+      if (ok) { beep(880, 0, 0.12, 'sine', 0.28); beep(1320, 0.13, 0.22, 'sine', 0.28); }
+      else { beep(220, 0, 0.24, 'sawtooth', 0.16); beep(160, 0.28, 0.34, 'sawtooth', 0.16); }
+    } catch (e) { }
+  }
+  try { navigator.vibrate && navigator.vibrate(ok ? 60 : [120, 80, 120]); } catch (e) { }
+}
+
 function renderMiniProg(pct, subText = '') {
   const safePct = Math.max(0, Math.min(100, Number(pct) || 0));
   const barColor = safePct >= 100 ? 'var(--emerald)' : (safePct > 0 ? 'var(--pri)' : '#CBD5E1');
@@ -2458,7 +2748,7 @@ function circularRing(pct, big, small, size = 138, th = 12) {
 }
 
 /* ===================== GEOMETRI OMR & STUDIO CETAK LJK UNIVERSAL (A4) ===================== */
-const G = { S: 4, W: 840, H: 1188, x0: 16, colW: 37, px: 5.6, py: 9, y0: 122, per: 10, r: 2.3 };
+const G = { S: 4, W: 840, H: 1188, x0: 16, colW: 37, px: 5.6, py: 9, y0: 136, per: 10, r: 2.3 };
 const bx = (q, j) => G.x0 + G.colW * Math.floor(q / G.per) + 9.5 + G.px * j;
 const by = q => G.y0 + G.py * (q % G.per);
 
@@ -2515,8 +2805,6 @@ function buildSingleLJKSvgInner(cfg) {
   const maxPg = Math.max(1, Math.min(50, Number(cfg.maxPg) || 50));
   const opsi = Number(cfg.opsi) === 4 ? 4 : 5;
   const zoom = Math.max(70, Math.min(130, Number(cfg.zoom) || 100)) / 100;
-  const esaiOn = Boolean(cfg.esaiOn);
-  const esaiCount = Math.max(1, Math.min(15, Number(cfg.esaiCount) || 5));
 
   const R = (x, y, w, h, f = '#000') => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${f}"/>`;
   const T = (x, y, t, sz = 3.0, w = 'normal', a = 'start', f = '#000') => `<text x="${x}" y="${y}" font-size="${sz}" font-weight="${w}" text-anchor="${a}" fill="${f}" font-family="Arial,Helvetica,sans-serif">${esc(t)}</text>`;
@@ -2540,31 +2828,43 @@ function buildSingleLJKSvgInner(cfg) {
   g += `<rect x="20" y="${bannerY.toFixed(2)}" width="170" height="${boxH.toFixed(2)}" rx="1.2" fill="none" stroke="#000" stroke-width="0.4"/>`;
   g += renderedTitle.svg;
 
-  // 3. Kotak Identitas Peserta (y = ~54 .. ~76)
+  // 3. Identitas manual (Nama, NIS, Kelas/Ruang tetap ditulis tangan)
   const boxY = Math.min(56, bannerY + boxH + 1.6);
-  g += `<rect x="20" y="${boxY.toFixed(2)}" width="112" height="9.5" rx="1.2" fill="none" stroke="#000" stroke-width="0.35"/>`;
-  g += T(22.5, boxY + 3.6, 'NAMA LENGKAP PESERTA', 2.1, 'bold');
-  g += T(22.5, boxY + 7.8, '..................................................................................', 2.5);
+  const manY = Math.min(54.5, Math.max(boxY, 52));
+  const manBox = (x, w, label) => `<rect x="${x}" y="${manY.toFixed(2)}" width="${w}" height="9.5" rx="1.2" fill="none" stroke="#000" stroke-width="0.35"/>`
+    + T(x + 2.5, manY + 3.6, label, 2.1, 'bold')
+    + `<line x1="${x + 2.5}" y1="${(manY + 7.8).toFixed(2)}" x2="${x + w - 2.5}" y2="${(manY + 7.8).toFixed(2)}" stroke="#000" stroke-width="0.25" stroke-dasharray="0.6,0.7"/>`;
+  g += manBox(20, 84, 'NAMA LENGKAP PESERTA') + manBox(106, 44, 'NIS') + manBox(152, 38, 'KELAS / RUANG');
 
-  g += `<rect x="135" y="${boxY.toFixed(2)}" width="55" height="9.5" rx="1.2" fill="none" stroke="#000" stroke-width="0.35"/>`;
-  g += T(137.5, boxY + 3.6, 'NO. PESERTA / NIS', 2.1, 'bold');
-  g += T(137.5, boxY + 7.8, '......................................', 2.5);
+  // 3b. Blok OMR: Nomor Peserta (2-12 digit) + Mata Pelajaran — dihitamkan peserta, dibaca otomatis (koordinat terkunci)
+  //     Ukuran bulatan sama dengan bulatan Pilihan Ganda (r = 2,3 mm)
+  const og = omrGeom();
+  const bandTop = 64.5, bandBot = 124.8;
+  g += `<rect x="20" y="${bandTop}" width="170" height="${(bandBot - bandTop).toFixed(2)}" rx="1.2" fill="none" stroke="#000" stroke-width="0.35"/>`;
+  g += `<line x1="${og.zoneLeft.toFixed(2)}" y1="${bandTop}" x2="${og.zoneLeft.toFixed(2)}" y2="${bandBot}" stroke="#000" stroke-width="0.25"/>`;
+  g += T(22, 67.5, 'MATA PELAJARAN', 2.2, 'bold') + T(43, 67.5, '(hitamkan 1 bulatan)', 1.8, 'normal', 'start', '#444');
+  g += T(og.zoneLeft + 2, 67.5, 'NOMOR PESERTA', 2.2, 'bold');
+  for (let c = 0; c < og.n; c++) {
+    g += `<rect x="${(og.gx0 + OMR.DX * c + 0.4).toFixed(2)}" y="68.4" width="${(OMR.DX - 0.8).toFixed(2)}" height="4.8" fill="none" stroke="#000" stroke-width="0.3"/>`;
+    for (let r = 0; r < 10; r++) {
+      g += `<circle cx="${og.digX(c).toFixed(2)}" cy="${og.digY(r).toFixed(2)}" r="${OMR.R}" fill="none" stroke="#000" stroke-width="0.32"/>`;
+    }
+  }
+  for (let r = 0; r < 10; r++) g += T(og.gx0 - 1.0, og.digY(r) + 0.8, String(r), 2.2, 'bold', 'end', '#222');
+  if (!og.list.length) g += T(22, 83.5, 'Belum ada mata pelajaran. Tambahkan di menu Korektor & Mapel.', 2.2, 'normal', 'start', '#666');
+  og.list.forEach((m, i) => {
+    const cx = og.mapX(i), cy = og.mapY(i), sz = 2.1, name = String(m.nama || '');
+    const avail = og.colW - 6.8, nat = name.length * sz * 0.53;
+    g += `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="${OMR.R}" fill="none" stroke="#000" stroke-width="0.32"/>`;
+    g += `<text x="${(cx + 3.4).toFixed(2)}" y="${(cy + 0.75).toFixed(2)}" font-size="${sz}" fill="#000" font-family="Arial,Helvetica,sans-serif"${nat > avail ? ` textLength="${avail.toFixed(2)}" lengthAdjust="spacingAndGlyphs"` : ''}>${esc(name)}</text>`;
+  });
 
-  const boxY2 = boxY + 11.0;
-  g += `<rect x="20" y="${boxY2.toFixed(2)}" width="112" height="9.5" rx="1.2" fill="none" stroke="#000" stroke-width="0.35"/>`;
-  g += T(22.5, boxY2 + 3.6, 'MATA PELAJARAN', 2.1, 'bold');
-  g += T(22.5, boxY2 + 7.8, '..................................................................................', 2.5);
-
-  g += `<rect x="135" y="${boxY2.toFixed(2)}" width="55" height="9.5" rx="1.2" fill="none" stroke="#000" stroke-width="0.35"/>`;
-  g += T(137.5, boxY2 + 3.6, 'KELAS / RUANG', 2.1, 'bold');
-  g += T(137.5, boxY2 + 7.8, '......................................', 2.5);
-
-  // 4. Area Pilihan Ganda (Keterangan Multi-Baris di atas y=116, lalu Bulatan PG terkunci di y0 = 122)
-  let afterPgY = 122;
+  // 4. Area Pilihan Ganda (Keterangan Multi-Baris di atas y=133, lalu Bulatan PG terkunci di y0 = G.y0 = 136)
+  let afterPgY = G.y0;
   if (pgOn) {
-    const pgHdrStart = Math.max(94, boxY2 + 13.5);
+    const pgHdrStart = 128.4;
     const pgHdrLines = set.pg_header_lines || DEFAULT_PG_HEADER_LINES;
-    const renderedPgHdr = renderMultiLinesSVG(pgHdrLines, 105, pgHdrStart, 117.5, 0.28, 0.9);
+    const renderedPgHdr = renderMultiLinesSVG(pgHdrLines, 105, pgHdrStart, 134.3, 0.28, 0.9);
     g += renderedPgHdr.svg;
 
     const totalSlots = Math.min(maxPg, cols * rows);
@@ -2578,7 +2878,7 @@ function buildSingleLJKSvgInner(cfg) {
       const r = pgOrder === 'col' ? (idx % rows) : Math.floor(idx / cols);
       const qNum = idx + 1;
       const baseX = (cols === 5 && rows === 10 && pgOrder === 'col') ? (G.x0 + G.colW * c) : (14 + colW * c);
-      const cy = (cols === 5 && rows === 10 && pgOrder === 'col') ? (G.y0 + G.py * r) : (122 + stepY * r);
+      const cy = (cols === 5 && rows === 10 && pgOrder === 'col') ? (G.y0 + G.py * r) : (G.y0 + stepY * r);
       g += T(baseX + 5.8, cy + 1.05, String(qNum).padStart(2, '0') + '.', 2.8, 'bold', 'end');
       for (let jj = 0; jj < opsi; jj++) {
         const cx = (cols === 5 && rows === 10 && pgOrder === 'col') ? bx(idx, jj) : (baseX + 9.5 + stepX * jj);
@@ -2595,23 +2895,6 @@ function buildSingleLJKSvgInner(cfg) {
   const hasFooterBoxes = showTtd || showNilai;
   const footerBoxH = 24;
   const footerBoxY = 276 - footerBoxH; // y = 252 .. 276
-
-  // 5. Area Uraian / Esai (Opsional)
-  if (esaiOn) {
-    let ey = pgOn ? Math.max(213, afterPgY + 5.5) : 102;
-    g += T(105, ey, 'AREA JAWABAN URAIAN / ESAI', 2.7, 'bold', 'middle');
-    ey += 3.2;
-    const maxEsaiY = hasFooterBoxes ? (footerBoxY - 3) : 274;
-    const availH = Math.max(20, maxEsaiY - ey);
-    const lineGap = Math.max(5.0, Math.min(10.5, availH / esaiCount));
-    for (let i = 0; i < esaiCount; i++) {
-      const yLine = ey + (i + 1) * lineGap;
-      if (yLine <= maxEsaiY) {
-        g += T(20, yLine - 1.1, `${i + 1}.`, 2.5, 'bold');
-        g += `<line x1="26" y1="${yLine.toFixed(1)}" x2="190" y2="${yLine.toFixed(1)}" stroke="#64748B" stroke-width="0.3" stroke-dasharray="1,0.8"/>`;
-      }
-    }
-  }
 
   // 6. Kotak Tanda Tangan Siswa & Tempat Pengisian Nilai oleh Guru di Bagian Bawah
   if (hasFooterBoxes) {
@@ -2691,6 +2974,8 @@ function renderStudioOverlay() {
       <label class="st-lbl">Baris: <input class="st-num" type="number" min="1" max="25" value="${st.rows}" data-bind="studioRows"></label>
       <label class="st-lbl">Maks PG: <input class="st-num" type="number" min="1" max="50" value="${st.maxPg}" data-bind="studioMaxPg"></label>
       <span class="bdg p">${st.maxPg} Soal</span>
+      <span class="bdg c" title="Atur di Pengaturan > Kop Surat & LJK">No. Peserta ${ljkDigits()} digit</span>
+      <span class="bdg ${omrMapelList().length > OMR.MAXMAPEL ? 'r' : 'c'}" title="Daftar mapel dari menu Korektor & Mapel">${Math.min(omrMapelList().length, OMR.MAXMAPEL)} Mapel${omrMapelList().length > OMR.MAXMAPEL ? ' (melebihi kapasitas)' : ''}</span>
 
       <div class="st-grp">
         <span style="font-size:11px;padding:0 6px;color:#94A3B8">Ukuran PG:</span>
@@ -2699,8 +2984,6 @@ function renderStudioOverlay() {
         <button type="button" class="st-pill" data-act="studioZoom" data-d="5">A+</button>
       </div>
 
-      <label class="st-lbl"><input type="checkbox" ${st.esaiOn ? 'checked' : ''} data-bind="studioEsaiOn"> Esai</label>
-      ${st.esaiOn ? `<input class="st-num" type="number" min="1" max="15" value="${st.esaiCount}" data-bind="studioEsaiCount" title="Jumlah baris esai">` : ''}
 
       <span style="flex:1"></span>
       <button type="button" class="btn sm emerald" data-act="studioPrint">${ic('printer', 15)} Cetak / Simpan PDF (A4)</button>
@@ -3169,17 +3452,52 @@ function handleFile(file) {
   img.src = URL.createObjectURL(file);
 }
 async function handleCanvas(c) {
-  const j = scanJ();
-  if (!j) return toast('Pilih paket ujian terlebih dulu', 'err');
   try {
     setBusy(true, 'Memproses lembar jawaban…');
     const a = await analyzeImage(c);
+    const idr = readIdentity(a.bin);
+    const ident = identifyFromSheet(idr);
+    const j = ident.paket || scanJ();
+    if (!j) {
+      playScanSound(false);
+      LIVE.cool = Date.now() + 4000;
+      toast('Mata pelajaran pada LJK tidak terbaca dan belum ada paket ujian yang dipilih. Pilih paket ujian lalu scan ulang.', 'err', 6500);
+      return;
+    }
+    if (ident.paket && S.ui.scanJ !== ident.paket.id) { S.ui.scanJ = ident.paket.id; S.ui.scanKelas = ''; }
+    if (ident.ok) {
+      S.ui.scanSiswa = ident.siswa.id;
+      if (S.ui.scanKelas && S.ui.scanKelas !== ident.siswa.kelas) S.ui.scanKelas = '';
+    }
     const fills = readBubbles(a.bin, j.jumlah_soal, j.jumlah_opsi);
     const answers = fills.map(decideRow), warn = [];
     const flat = fills.flat().sort((x, y) => x - y);
     if (flat[flat.length >> 1] > 0.25) warn.push('Banyak bulatan terbaca gelap: periksa bayangan/pencahayaan lalu scan ulang.');
-    setResult({ siswaId: S.ui.scanSiswa || '', answers, warp: a.warp, warn });
-  } catch (e) { console.error(e); toast(errMsg(e), 'err', 5500); } finally { setBusy(false); }
+    setResult({ siswaId: S.ui.scanSiswa || '', answers, warp: a.warp, bin: a.bin, warn, ident: ident.info, edited: false });
+    playScanSound(ident.ok);
+    LIVE.cool = Date.now() + 2500;
+    if (ident.ok) toast(`LJK terbaca: ${ident.siswa.nama} — ${ident.mapel.nama}`);
+    else toast('LJK terbaca, tetapi identitas belum lengkap. Periksa / pilih paket & siswa secara manual.', 'err', 5000);
+  } catch (e) {
+    console.error(e);
+    playScanSound(false);
+    LIVE.cool = Date.now() + 4000;
+    toast(errMsg(e), 'err', 5500);
+  } finally { setBusy(false); }
+}
+
+/* Baca ulang jawaban dari gambar yang sama setelah paket diubah manual (tanpa scan ulang) */
+function rereadScanForPaket() {
+  const r = S.scanR, j = scanJ();
+  if (!r || !r.bin || !j) return false;
+  const fills = readBubbles(r.bin, j.jumlah_soal, j.jumlah_opsi);
+  r.answers = fills.map(decideRow);
+  r.key = kunciOf(j.id);
+  r.edited = false;
+  r.warn = [];
+  const flat = fills.flat().sort((x, y) => x - y);
+  if (flat[flat.length >> 1] > 0.25) r.warn.push('Banyak bulatan terbaca gelap: periksa bayangan/pencahayaan lalu scan ulang.');
+  return true;
 }
 function simulateScan() {
   if (!IS_PREVIEW) return;
@@ -3195,8 +3513,7 @@ function setResult(r) {
   r.key = kunciOf(j.id);
   S.scanR = r;
   markDirty();
-  renderScanLeft();
-  renderResult();
+  renderView();
 }
 function calcScanR() {
   const j = scanJ(), r = S.scanR;
@@ -3216,6 +3533,7 @@ function renderScanLeft() {
       <label class="btn sm">${ic('camera', 15)} Ambil Foto<input type="file" accept="image/*" capture="environment" hidden data-bind="scanFile"></label>
       <label class="btn sm ghost">${ic('image-up', 15)} Pilih Galeri / File<input type="file" accept="image/*" hidden data-bind="scanFile"></label>
       <button type="button" class="btn sm ${S.ui.scanMode === 'cam' ? 'amber' : 'ghost'}" data-act="scanMode" data-m="cam">${ic('video', 15)} Kamera Live</button>
+      <button type="button" class="btn sm ghost" data-act="soundToggle" title="Bunyi saat LJK berhasil / gagal terbaca">${ic(SND.on ? 'volume-2' : 'volume-x', 15)} Suara ${SND.on ? 'ON' : 'OFF'}</button>
       ${IS_PREVIEW ? `<button type="button" class="btn sm ghost" style="background:#EEF2FF;color:#4F46E5;border-color:#C7D2FE" data-act="simScan">${ic('sparkles', 15)} Simulasi</button>` : ''}
     </div>
     ${r ? `<button type="button" class="btn sm danger" data-act="scanCancel">${ic('rotate-ccw', 14)} Scan Ulang</button>` : ''}
@@ -3259,7 +3577,7 @@ function renderScanLeft() {
     <div class="dropzone">
       <div style="width:48px;height:48px;border-radius:16px;background:#E0F2FE;color:var(--pri);display:grid;place-items:center;margin:0 auto 12px">${ic('scan-line', 24)}</div>
       <b style="display:block;color:var(--ink);font-size:14.5px;margin-bottom:4px">Belum ada gambar LJK yang diunggah</b>
-      <p style="font-size:12px;max-width:340px;margin:0 auto 16px">Pilih foto lembar LJK dari galeri perangkat atau ambil foto langsung dengan kamera (pastikan 4 kotak hitam sudut LJK terlihat utuh).</p>
+      <p style="font-size:12px;max-width:340px;margin:0 auto 16px">Pilih foto lembar LJK dari galeri perangkat atau ambil foto langsung dengan kamera (pastikan 4 kotak hitam sudut LJK terlihat utuh). Mata pelajaran & nomor peserta dibaca otomatis dari bulatan yang dihitamkan.</p>
       <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
         <label class="btn sm">${ic('camera', 15)} Ambil Foto Kamera<input type="file" accept="image/*" capture="environment" hidden data-bind="scanFile"></label>
         <label class="btn sm ghost">${ic('image-up', 15)} Pilih File / Galeri LJK<input type="file" accept="image/*" hidden data-bind="scanFile"></label>
@@ -3285,6 +3603,7 @@ function renderResult() {
     </div>
     <p style="font-size:12px;color:var(--muted);margin-bottom:12px">Periksa biodata peserta, ringkasan skor, dan klik bulatan apabila perlu koreksi manual.</p>
 
+    ${r && r.ident ? identBoxHTML(r, j) : ''}
     ${s ? `
     <div class="stu-active-card">
       <div class="stu-cls-badge">${esc(s.kelas)}</div>
@@ -3303,7 +3622,7 @@ function renderResult() {
       </div>
       <button class="btn" style="width:100%;justify-content:center" disabled>${ic('save', 16)} Simpan Hasil Scan LJK</button>
     ` : `
-      ${r.warn.map(w => `<div class="warn">${ic('alert-triangle', 14)} ${esc(w)}</div>`).join('')}
+      ${[...(r.ident?.warn || []), ...r.warn].map(w => `<div class="warn">${ic('alert-triangle', 14)} ${esc(w)}</div>`).join('')}
       <div id="scanSum"></div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin:12px 0 4px;gap:8px;flex-wrap:wrap">
         <b style="font-size:12.5px">Koreksi Butir PG (Klik Bulatan untuk Mengubah)</b>
@@ -3395,6 +3714,10 @@ function refreshResult() {
       ctx.strokeStyle = '#1D74F5'; ctx.lineWidth = 3; ctx.stroke();
     }
   }
+  (r.ident?.marks || []).forEach(m => {
+    ctx.beginPath(); ctx.arc(m.x * G.S, m.y * G.S, OMR.R * G.S * 1.3, 0, 7);
+    ctx.strokeStyle = '#F59E0B'; ctx.lineWidth = 3; ctx.stroke();
+  });
 }
 
 async function saveResult() {
@@ -3455,12 +3778,12 @@ function pgScan() {
   }
   if (S.scanR) S.scanR.siswaId = S.ui.scanSiswa;
 
-  return head('Koreksi Scan LJK (Pilihan Ganda)', 'Unggah atau foto lembar LJK di sisi kiri dan verifikasi hasil deteksi serta skor peserta di sisi kanan.',
+  return head('Koreksi Scan LJK (Pilihan Ganda)', 'Unggah atau foto lembar LJK di sisi kiri. Mata pelajaran & nama siswa terisi otomatis dari LJK, dan tetap dapat diubah manual.',
     `<button class="btn" data-act="jadwalForm">${ic('plus', 16)} Tambah Paket Ujian</button>
      <button class="btn ghost" data-act="studioOpen">${ic('printer', 16)} Cetak Template LJK</button>`) +
     `<div class="card" style="margin-bottom:18px">
       <div class="fg3">
-        <label class="f" style="margin:0"><span>PAKET UJIAN</span>
+        <label class="f" style="margin:0"><span>PAKET UJIAN <small style="font-weight:500;color:var(--muted)">(otomatis dari LJK)</small></span>
           <select class="inp" data-bind="scanJ">
             ${js.length ? js.map(x => `<option value="${x.id}" ${x.id === S.ui.scanJ ? 'selected' : ''}>${esc(examLabel(x))}</option>`).join('') : '<option value="">Belum ada paket</option>'}
           </select>
@@ -3471,7 +3794,7 @@ function pgScan() {
             ${availKelas.map(k => `<option value="${esc(k)}" ${k === S.ui.scanKelas ? 'selected' : ''}>Kelas ${esc(k)}</option>`).join('')}
           </select>
         </label>
-        <label class="f" style="margin:0"><span>SISWA PESERTA</span>
+        <label class="f" style="margin:0"><span>SISWA PESERTA <small style="font-weight:500;color:var(--muted)">(otomatis dari LJK)</small></span>
           <select class="inp" data-bind="scanSiswa">
             ${siswaPool.length ? siswaPool.map(s => {
               const done = j && D().hasil.some(h => h.jadwal_id === j.id && h.siswa_id === s.id);
@@ -4172,11 +4495,289 @@ async function rkExportAkhirXlsx() {
   }, 'Mengekspor Rekap Nilai Akhir ke Excel…');
 }
 
+/* ===================== PAKET & KUNCI: UNDUH / UNGGAH EXCEL ===================== */
+const JD_COLS = [
+  ['id', 'ID Paket (jangan diubah)'],
+  ['nama', 'Mata Pelajaran *'],
+  ['kode', 'Kode Paket'],
+  ['kelas', 'Kelas * (pisahkan dengan koma)'],
+  ['guru', 'Korektor / Guru (nama atau username)'],
+  ['kkm', 'KKM'],
+  ['soal', 'Jumlah Soal PG * (1-50)'],
+  ['opsi', 'Jumlah Opsi (4 atau 5)'],
+  ['esai', 'Jumlah Esai (0 = tanpa esai)'],
+  ['bobot', 'Bobot PG (%)'],
+  ['skorEsai', 'Skor Maks per Esai'],
+  ['status', 'Status (aktif / selesai)'],
+  ['kunci', 'Kunci Jawaban PG (opsional)']
+];
+const JD_SYN = {
+  id: ['id', 'idpaket'],
+  nama: ['matapelajaran', 'mapel', 'namaujian', 'namamapel', 'namamatapelajaran'],
+  kode: ['kodepaket', 'kode'],
+  kelas: ['kelas', 'kelaspeserta'],
+  guru: ['korektorguru', 'korektor', 'guru', 'gurupengampu'],
+  kkm: ['kkm'],
+  soal: ['jumlahsoalpg', 'jumlahsoal', 'soalpg', 'jmlsoal', 'jumlahpg'],
+  opsi: ['jumlahopsi', 'jumlahopsipg', 'opsi'],
+  esai: ['jumlahesai', 'jumlahsoalesai', 'esai'],
+  bobot: ['bobotpg'],
+  skorEsai: ['skormaksperesai', 'skormaksesai', 'skoresai', 'skormaks'],
+  status: ['status', 'statuspaket'],
+  kunci: ['kuncijawabanpg', 'kuncijawaban', 'kuncipg', 'kunci']
+};
+const jdNorm = h => String(h ?? '').toLowerCase().replace(/\(.*?\)/g, '').replace(/[^a-z0-9]/g, '');
+const jdLow = s => String(s ?? '').trim().toLowerCase();
+
+function jdHeaderMap(row) {
+  const map = {};
+  (row || []).forEach((h, i) => {
+    const k = jdNorm(h);
+    if (!k) return;
+    for (const f in JD_SYN) if (map[f] == null && JD_SYN[f].includes(k)) { map[f] = i; break; }
+  });
+  return map;
+}
+
+const jdKunciString = j => {
+  const a = Array.from({ length: j.jumlah_soal }, (_, i) => (j.kunci || [])[i] || '');
+  return a.some(Boolean) ? a.map(x => x || '-').join('') : '';
+};
+
+function jadwalToAoa(list) {
+  const rows = list.slice().sort((a, b) => String(a.nama_ujian || '').localeCompare(String(b.nama_ujian || ''), 'id', { numeric: true }) || String(a.kode_paket || '').localeCompare(String(b.kode_paket || ''), 'id', { numeric: true }))
+    .map(j => [
+      j.id, j.nama_ujian, j.kode_paket || '', (j.kelas_list || []).join(', '), guruOf(j.guru_id)?.nama || '',
+      kkmOf(j), j.jumlah_soal, j.jumlah_opsi, j.jumlah_esai || 0, j.bobot_pg ?? 100,
+      j.jumlah_esai > 0 ? (j.skor_maks_esai?.[0] || 20) : '', j.status === 'selesai' ? 'selesai' : 'aktif', jdKunciString(j)
+    ]);
+  return [JD_COLS.map(c => c[1]), ...rows];
+}
+
+function jadwalTemplateAoa() {
+  const m = mapelSorted();
+  const kl = kelasList();
+  return [
+    JD_COLS.map(c => c[1]),
+    ['', m[0]?.nama || 'Matematika', 'A', kl.slice(0, 2).join(', ') || '9A, 9B', '', m[0]?.kkm ?? 76, 20, 5, 0, 100, '', 'aktif', 'ABCDEABCDEABCDEABCDE'],
+    ['', m[1]?.nama || 'Bahasa Indonesia', '', kl[0] || '9A', '', m[1]?.kkm ?? 76, 30, 4, 0, 100, '', 'aktif', '']
+  ];
+}
+
+function jadwalGuideAoa() {
+  return [
+    ['PETUNJUK PENGISIAN DATA PAKET & KUNCI JAWABAN'],
+    [''],
+    ['1. Gunakan sheet "Paket". Satu baris = satu paket ujian. Jangan mengubah / menghapus baris judul kolom.'],
+    ['2. Kolom bertanda * wajib diisi: Mata Pelajaran, Kelas, Jumlah Soal PG.'],
+    ['3. Mata Pelajaran sebaiknya sama persis dengan nama di menu Korektor & Mapel agar LJK dapat mengenali mapel secara otomatis.'],
+    ['4. Kelas lebih dari satu dipisahkan koma, contoh: 9A, 9B, 9C.'],
+    ['5. Kolom ID Paket diisi otomatis saat unduh data. Jika ID terisi dan cocok, baris akan MEMPERBARUI paket tersebut. Jika kosong, sistem mencocokkan berdasarkan Mata Pelajaran + Kode Paket + Kelas; bila tidak ada yang cocok, paket BARU dibuat.'],
+    ['6. Korektor / Guru: isi nama atau username guru (khusus admin). Kosong = tidak diubah (paket lama) / Admin Panitia (paket baru). Akun guru otomatis menjadi pemilik paket yang diunggahnya.'],
+    ['7. Kunci Jawaban PG BERSIFAT OPSIONAL. Isi dengan huruf berurutan tanpa spasi, contoh: ABCDEABCDE. Angka 1-5 juga diterima (1=A ... 5=E). Gunakan tanda - untuk nomor yang kuncinya belum ada.'],
+    ['8. Jika kolom kunci dikosongkan: paket lama TIDAK diubah kuncinya, paket baru dibuat tanpa kunci (dapat diisi kemudian lewat tombol "Kunci PG").'],
+    ['9. Jika kunci lebih pendek dari Jumlah Soal PG, sisa nomor dikosongkan; jika lebih panjang, kelebihannya diabaikan.'],
+    ['10. Bobot PG diabaikan (otomatis 100%) bila Jumlah Esai = 0. Status: aktif atau selesai (kosong = aktif). KKM kosong = KKM mapel / KKM bawaan.'],
+    ['11. Format kolom Kunci Jawaban sebaiknya Teks agar angka di depan tidak berubah oleh Excel.']
+  ];
+}
+
+/* Membaca array-of-arrays hasil sheet -> rencana impor (murni, tanpa efek samping) */
+function planJadwalImport(aoa) {
+  const rows = (aoa || []).filter(r => Array.isArray(r) && r.some(c => String(c ?? '').trim() !== ''));
+  if (!rows.length) return { error: 'File kosong / tidak ada data.' };
+  let hi = -1, map = null;
+  for (let i = 0; i < Math.min(rows.length, 6); i++) {
+    const m = jdHeaderMap(rows[i]);
+    if (m.nama != null && m.kelas != null && m.soal != null) { hi = i; map = m; break; }
+  }
+  if (hi < 0) return { error: 'Judul kolom tidak dikenali. Gunakan template dari tombol “Template Excel”: minimal kolom Mata Pelajaran, Kelas, dan Jumlah Soal PG.' };
+
+  const admin = isAdmin(), own = visJadwal(), items = [], seen = new Set();
+  const knownKelas = new Set(kelasList().map(jdLow));
+  const mapelByName = new Map(D().mapel.map(m => [jdLow(m.nama), m]));
+
+  rows.slice(hi + 1).forEach((r, idx) => {
+    const line = idx + hi + 2;
+    const cell = f => map[f] == null ? '' : String(r[map[f]] ?? '').trim();
+    const num = f => { const s = cell(f).replace(',', '.'); return s === '' ? null : Number(s); };
+    const it = { line, errors: [], warns: [], mode: 'baru', id: '', row: null, kunciState: '—' };
+
+    const nama = cell('nama'), kode = cell('kode');
+    if (!nama) it.errors.push('Mata Pelajaran kosong');
+
+    const kelas_list = [...new Set(cell('kelas').split(/[,;\/\n]+/).map(s => s.trim()).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b, 'id', { numeric: true }));
+    if (!kelas_list.length) it.errors.push('Kelas kosong');
+    else {
+      const unk = kelas_list.filter(k => !knownKelas.has(jdLow(k)));
+      if (unk.length) it.warns.push(`Kelas ${unk.join(', ')} belum memiliki peserta`);
+    }
+
+    const soal = num('soal');
+    if (soal == null || !Number.isInteger(soal) || soal < 1 || soal > 50) it.errors.push('Jumlah Soal PG harus bilangan 1–50');
+
+    let opsi = num('opsi'); if (opsi == null) opsi = 5;
+    if (opsi !== 4 && opsi !== 5) { it.errors.push('Jumlah Opsi harus 4 atau 5'); opsi = 5; }
+
+    let esai = num('esai'); if (esai == null) esai = 0;
+    if (!Number.isInteger(esai) || esai < 0 || esai > 20) { it.errors.push('Jumlah Esai harus bilangan 0–20'); esai = 0; }
+
+    let bobot = esai === 0 ? 100 : num('bobot');
+    if (bobot == null || Number.isNaN(bobot)) bobot = 80;
+    bobot = Math.max(0, Math.min(100, bobot));
+
+    let skor = num('skorEsai'); if (skor == null || Number.isNaN(skor) || skor < 1) skor = 20;
+
+    const mp = mapelByName.get(jdLow(nama));
+    if (nama && !mp) it.warns.push('Mapel belum ada di daftar Mata Pelajaran (LJK tidak dapat mengenalinya otomatis)');
+    let kkm = num('kkm');
+    if (kkm == null || Number.isNaN(kkm)) kkm = mp?.kkm ?? D().settings.kkm_default ?? 76;
+    if (kkm < 0 || kkm > 100) { it.errors.push('KKM harus 0–100'); kkm = 76; }
+
+    let status = jdLow(cell('status'));
+    if (!status) status = 'aktif';
+    else if (status !== 'aktif' && status !== 'selesai') { it.warns.push('Status tidak dikenal, dianggap aktif'); status = 'aktif'; }
+
+    // Pencocokan paket yang sudah ada
+    const idCell = cell('id');
+    const kelasKey = kelas_list.map(jdLow).join('|');
+    let old = idCell ? own.find(j => j.id === idCell) : null;
+    if (!old && nama) old = own.find(j => jdLow(j.nama_ujian) === jdLow(nama) && jdLow(j.kode_paket) === jdLow(kode) && (j.kelas_list || []).map(jdLow).sort().join('|') === kelasKey);
+    if (idCell && !own.find(j => j.id === idCell) && D().jadwal.find(j => j.id === idCell)) it.errors.push('Paket ini milik pengguna lain');
+    if (old) { it.mode = 'update'; it.id = old.id; }
+    const dupKey = old ? 'id:' + old.id : `new:${jdLow(nama)}|${jdLow(kode)}|${kelasKey}`;
+    if (nama && seen.has(dupKey)) it.errors.push('Duplikat di dalam file');
+    seen.add(dupKey);
+
+    // Guru
+    let guru_id;
+    if (!admin) guru_id = S.user.id;
+    else {
+      const g = cell('guru');
+      if (g) {
+        const fg = D().guru.find(x => jdLow(x.nama) === jdLow(g) || jdLow(x.username) === jdLow(g));
+        if (!fg) it.errors.push(`Guru “${g}” tidak ditemukan`); else guru_id = fg.id;
+      } else if (!old) guru_id = null;
+    }
+
+    // Kunci jawaban (opsional)
+    let kunci;
+    const rawK = cell('kunci');
+    if (rawK) {
+      if (/^\d+(\.\d+)?e\+\d+$/i.test(rawK)) it.errors.push('Kunci terbaca sebagai angka; ubah format kolom menjadi Teks');
+      else {
+        const chars = rawK.replace(/[\s,;|]+/g, '').toUpperCase().split('');
+        const arr = chars.map(ch => normalizeKeyChar(ch, opsi));
+        const bad = chars.filter((ch, i) => !arr[i] && !/[-._X?]/.test(ch)).length;
+        if (bad) it.warns.push(`${bad} karakter kunci tidak valid dikosongkan`);
+        if (soal && chars.length > soal) it.warns.push(`Kunci ${chars.length} karakter > ${soal} soal, kelebihan diabaikan`);
+        if (soal && chars.length < soal) it.warns.push(`Kunci hanya ${chars.length} dari ${soal} soal`);
+        kunci = Array.from({ length: soal || 0 }, (_, i) => arr[i] || '');
+        it.kunciState = `${kunci.filter(Boolean).length}/${soal || 0} terisi`;
+      }
+    } else it.kunciState = old ? 'tidak diubah' : '—';
+
+    if (!it.errors.length) {
+      const row = {
+        kode_paket: kode, nama_ujian: nama, kkm, kelas_list, kelas: kelas_list.join(', '),
+        jumlah_soal: soal, jumlah_opsi: opsi, bobot_pg: bobot, jumlah_esai: esai, bobot_esai: esai === 0 ? 0 : 100 - bobot,
+        skor_maks_esai: Array.from({ length: esai }, () => skor), status
+      };
+      if (guru_id !== undefined) row.guru_id = guru_id;
+      if (kunci) row.kunci = kunci;
+      else row.kunci = old && Array.isArray(old.kunci) ? Array.from({ length: soal }, (_, i) => old.kunci[i] || '') : [];
+      it.row = row;
+    }
+    it.view = { nama, kode, kelas: kelas_list.join(', '), soal };
+    items.push(it);
+  });
+  if (!items.length) return { error: 'Tidak ada baris data di bawah judul kolom.' };
+  return { items };
+}
+
+async function jadwalDownload(templateOnly = false) {
+  const list = visJadwal();
+  if (!templateOnly && !list.length) return toast('Belum ada paket ujian untuk diunduh. Gunakan “Template Excel” untuk mulai mengisi data.', 'err', 4500);
+  const ok = await guard(async () => {
+    await loadScript(LIBS.xlsx);
+    const aoa = templateOnly ? jadwalTemplateAoa() : jadwalToAoa(list);
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!cols'] = [{ wch: 22 }, { wch: 28 }, { wch: 12 }, { wch: 22 }, { wch: 24 }, { wch: 7 }, { wch: 12 }, { wch: 12 }, { wch: 12 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 56 }];
+    const wsG = XLSX.utils.aoa_to_sheet(jadwalGuideAoa());
+    wsG['!cols'] = [{ wch: 150 }];
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Paket');
+    XLSX.utils.book_append_sheet(wb, wsG, 'Petunjuk');
+    const stamp = new Date().toISOString().slice(0, 10);
+    XLSX.writeFile(wb, templateOnly ? 'Template_Paket_Kunci.xlsx' : `Data_Paket_Kunci_${stamp}.xlsx`);
+    return true;
+  }, 'Menyiapkan file Excel…');
+  if (ok) toast(templateOnly ? 'Template Excel diunduh' : `${list.length} paket ujian (beserta kunci jawaban) diunduh`);
+}
+
+async function jadwalReadFile(f) {
+  await loadScript(LIBS.xlsx);
+  const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
+  const names = wb.SheetNames || [];
+  const toAoa = n => XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, defval: '', blankrows: false });
+  const ordered = [...names.filter(n => jdLow(n) === 'paket'), ...names.filter(n => jdLow(n) !== 'paket')];
+  let firstErr = null;
+  for (const n of ordered) {
+    const plan = planJadwalImport(toAoa(n));
+    if (!plan.error) return plan;
+    firstErr = firstErr || plan.error;
+  }
+  return { error: firstErr || 'File tidak berisi sheet yang dapat dibaca.' };
+}
+
+function jadwalImportModal(plan) {
+  S.ui.jdImport = plan;
+  const its = plan.items, okN = its.filter(i => !i.errors.length), nNew = okN.filter(i => i.mode === 'baru').length, nUp = okN.filter(i => i.mode === 'update').length, nErr = its.length - okN.length;
+  openModal(`<div class="mh"><h3 style="margin:0">Pratinjau Unggah Data Paket & Kunci</h3><button class="btn sm ghost ico-b" data-act="closeModal">${ic('x', 16)}</button></div>
+  <p style="color:var(--muted);font-size:12px;margin:6px 0 10px">${its.length} baris dibaca: <b style="color:#047857">${nNew} paket baru</b> • <b style="color:#1D4ED8">${nUp} diperbarui</b>${nErr ? ` • <b style="color:#B91C1C">${nErr} dilewati (error)</b>` : ''}. Kolom kunci jawaban opsional — bila kosong, kunci paket lama tidak diubah.</p>
+  <div class="tw" style="max-height:52vh;overflow:auto"><table><thead><tr><th>Baris</th><th>Aksi</th><th>Mata Pelajaran</th><th>Kode</th><th>Kelas</th><th>Soal</th><th>Kunci</th><th>Catatan</th></tr></thead><tbody>
+  ${its.map(i => `<tr>
+    <td>${i.line}</td>
+    <td>${i.errors.length ? '<span class="bdg r">Error</span>' : (i.mode === 'update' ? '<span class="bdg c">Perbarui</span>' : '<span class="bdg g">Baru</span>')}</td>
+    <td>${esc(i.view.nama || '-')}</td><td>${esc(i.view.kode || '-')}</td><td>${esc(i.view.kelas || '-')}</td><td>${esc(i.view.soal ?? '')}</td>
+    <td>${esc(i.kunciState)}</td>
+    <td style="font-size:11px">${i.errors.map(e => `<div style="color:#B91C1C">✗ ${esc(e)}</div>`).join('')}${i.warns.map(w => `<div style="color:#B45309">! ${esc(w)}</div>`).join('')}</td>
+  </tr>`).join('')}
+  </tbody></table></div>
+  <div class="macts"><button class="btn ghost" data-act="closeModal">Batal</button>
+  <button class="btn" data-act="jdImportDo" ${okN.length ? '' : 'disabled'}>${ic('upload', 15)}Impor ${okN.length} Paket</button></div>`, true);
+}
+
+async function jadwalImportDo() {
+  const plan = S.ui.jdImport;
+  if (!plan) return;
+  const okIt = plan.items.filter(i => !i.errors.length);
+  if (!okIt.length) return;
+  const ups = okIt.filter(i => i.mode === 'update'), news = okIt.filter(i => i.mode === 'baru');
+  const done = await guard(async () => {
+    for (let i = 0; i < ups.length; i += 20) await Promise.all(ups.slice(i, i + 20).map(u => dbUpdate('jadwal', u.id, u.row)));
+    if (news.length) await dbInsert('jadwal', news.map(n => n.row));
+    await reload(['jadwal', 'siswa', 'hasil']);
+    return true;
+  }, `Mengimpor ${okIt.length} paket ujian…`);
+  if (done) {
+    S.ui.jdImport = null;
+    closeModal();
+    const withKey = okIt.filter(i => i.row.kunci && i.row.kunci.some(Boolean)).length;
+    toast(`Impor selesai: ${news.length} paket baru, ${ups.length} diperbarui • ${withKey} paket memiliki kunci jawaban`);
+    renderView();
+  }
+}
+
 /* ---------- 5. Paket & Kunci (Jadwal & LJK) ---------- */
 function pgJadwal() {
   const rows = visJadwal().filter(j => matchQ([j.nama_ujian, j.kode_paket, j.kelas])), pg = paginate(rows, 'jadwal', 12);
   return head('Paket & Kunci Jawaban', 'Atur komposisi paket soal PG & Esai, kunci jawaban, dan Studio Cetak LJK Universal',
     `<button class="btn ghost" data-act="studioOpen">${ic('printer', 16)}Cetak LJK Universal (A4)</button>
+     <button class="btn ghost" data-act="jdXlsxDown" title="Unduh semua paket beserta kunci jawaban (Excel)">${ic('download', 16)}Unduh Data (Excel)</button>
+     <label class="btn ghost" title="Unggah paket (kunci jawaban opsional) dari Excel">${ic('upload', 16)}Unggah Data (Excel)<input type="file" accept=".xlsx,.xls,.csv" hidden data-bind="jadwalXlsx"></label>
+     <button class="btn ghost" data-act="jdXlsxTpl" title="Unduh contoh format Excel">${ic('download', 16)}Template Excel</button>
      <button class="btn" data-act="jadwalForm">${ic('plus', 16)}Tambah Paket Ujian</button>`) +
     (rows.length ? `<div class="jg">${pg.rows.map(j => {
       const pes = pesertaJadwal(j).length, h = hasilOf(j.id).length, p = pes ? Math.min(100, Math.round(h / pes * 100)) : 0;
@@ -4324,12 +4925,14 @@ async function jdSave() {
 /* ---------- 6. Peserta & Kelas ---------- */
 function pgSiswa() {
   const f = S.ui.kelasF;
-  const rows = D().siswa.filter(s => (!f || s.kelas === f) && matchQ([s.nama, s.nis, s.nisn, s.kelas]))
+  const rows = D().siswa.filter(s => (!f || s.kelas === f) && matchQ([s.nama, s.nis, s.nisn, s.kelas, s.no_peserta]))
     .sort((a, b) => (a.kelas || '').localeCompare(b.kelas || '', 'id', { numeric: true }) || a.nama.localeCompare(b.nama));
   const pg = paginate(rows, 'siswa', 15, true);
   return head('Peserta Ujian & Kelas', 'Data peserta didik, persentase progres ujian, dan rata-rata nilai',
     `${isAdmin() ? `<button class="btn ghost" data-act="siswaBulk">${ic('clipboard-paste', 16)}Input Massal</button><label class="btn ghost">${ic('upload', 16)}Impor CSV<input type="file" accept=".csv,.txt" hidden data-bind="siswaCsv"></label>` : ''}
      <button class="btn ghost" data-act="siswaTpl">${ic('download', 16)}Template CSV</button>
+     <button class="btn ghost" data-act="siswaNoPrint">${ic('printer', 16)}Cetak Daftar No. Peserta</button>
+     ${isAdmin() ? `<button class="btn ghost" data-act="siswaNoAuto">${ic('sparkles', 16)}Isi Otomatis No. Peserta</button>` : ''}
      ${isAdmin() ? `<button class="btn" data-act="siswaForm">${ic('plus', 16)}Tambah Peserta</button>` : ''}`) +
     `<div class="acts" style="margin-bottom:14px">
       <select class="inp" style="max-width:220px" data-bind="kelasF">
@@ -4337,7 +4940,8 @@ function pgSiswa() {
         ${kelasList().map(k => `<option ${k === f ? 'selected' : ''}>${esc(k)}</option>`).join('')}
       </select>
     </div>
-    <div class="tw"><table><thead><tr><th>No</th><th>NIS</th><th>NISN</th><th>Nama Peserta</th><th>Kelas</th><th>L/P</th><th>Progres & Nilai</th><th>Status</th>${isAdmin() ? '<th></th>' : ''}</tr></thead><tbody>${pg.rows.map((s, i) => {
+    ${noPesBanner()}
+    <div class="tw"><table><thead><tr><th>No</th><th>NIS</th><th>NISN</th><th>No. Peserta</th><th>Nama Peserta</th><th>Kelas</th><th>L/P</th><th>Progres & Nilai</th><th>Status</th>${isAdmin() ? '<th></th>' : ''}</tr></thead><tbody>${pg.rows.map((s, i) => {
       const clsUpper = String(s.kelas || '').trim().toUpperCase();
       const assignedExams = D().jadwal.filter(j => (j.kelas_list || []).some(k => String(k).trim().toUpperCase() === clsUpper));
       const studentResults = D().hasil.filter(h => h.siswa_id === s.id);
@@ -4352,6 +4956,7 @@ function pgSiswa() {
         <td>${pg.start + i + 1}</td>
         <td><b>${esc(s.nis)}</b></td>
         <td>${esc(s.nisn || '-')}</td>
+        <td>${noPesKey(s.no_peserta) ? `<code class="np">${esc(noPesKey(s.no_peserta))}</code>` : (s.no_peserta ? `<span class="bdg r" title="Tidak valid / melebihi ${ljkDigits()} digit">${esc(s.no_peserta)} ✗</span>` : '<span class="bdg a">Kosong</span>')}</td>
         <td><b>${esc(s.nama)}</b></td>
         <td><span class="bdg c">${esc(s.kelas)}</span></td>
         <td>${esc(s.jenis_kelamin || '-')}</td>
@@ -4364,11 +4969,12 @@ function pgSiswa() {
     }).join('')}</tbody></table>${rows.length ? '' : empty('Belum ada data peserta ujian')}${pg.html}</div>`;
 }
 function siswaForm(id) {
-  const s = id ? D().siswa.find(x => x.id === id) : { nis: '', nisn: '', nama: '', kelas: '', jenis_kelamin: 'L', aktif: true };
+  const s = id ? D().siswa.find(x => x.id === id) : { nis: '', nisn: '', no_peserta: '', nama: '', kelas: '', jenis_kelamin: 'L', aktif: true };
   openModal(`<h3>${id ? 'Ubah' : 'Tambah'} Peserta Ujian</h3><form data-form="siswa"><input type="hidden" name="id" value="${id || ''}"><div class="fg">
     <label class="f"><span>NIS *</span><input class="inp" name="nis" required value="${esc(s.nis)}"></label>
     <label class="f"><span>NISN</span><input class="inp" name="nisn" value="${esc(s.nisn || '')}"></label>
     <label class="f full"><span>Nama Lengkap *</span><input class="inp" name="nama" required value="${esc(s.nama)}"></label>
+    <label class="f full"><span>No. Peserta (angka, maks. ${ljkDigits()} digit) <small style="color:var(--muted)">— dipakai untuk membaca LJK otomatis</small></span><input class="inp" name="no_peserta" inputmode="numeric" pattern="[0-9]*" maxlength="${ljkDigits()}" value="${esc(s.no_peserta || '')}" placeholder="mis. ${'1'.padStart(ljkDigits(), '0')}"></label>
     <label class="f"><span>Kelas *</span><input class="inp" name="kelas" list="kelasDatalist" required value="${esc(s.kelas)}" placeholder="mis. 9A"><datalist id="kelasDatalist">${kelasList().map(k => `<option value="${esc(k)}">`).join('')}</datalist></label>
     <label class="f"><span>Jenis Kelamin</span><select class="inp" name="jenis_kelamin"><option value="L" ${s.jenis_kelamin === 'L' ? 'selected' : ''}>Laki-laki (L)</option><option value="P" ${s.jenis_kelamin === 'P' ? 'selected' : ''}>Perempuan (P)</option></select></label>
     <label class="f full"><span style="display:flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" name="aktif" ${s.aktif !== false ? 'checked' : ''}> Peserta aktif mengikuti ujian</span></label>
@@ -4381,7 +4987,8 @@ function siswaBulkModal() {
   <p style="font-size:12px;color:var(--muted);margin-bottom:8px">Tempel data langsung dari Excel / Spreadsheet (pemisah <b>Tab</b>, titik koma <b>;</b>, atau koma <b>,</b>). Mendukung format:<br>
   • 5 kolom: <b>NIS ; NISN ; Nama Lengkap ; Kelas ; L/P</b><br>
   • 4 kolom: <b>NIS ; Nama Lengkap ; Kelas ; L/P</b> (tanpa NISN) atau <b>NIS ; NISN ; Nama ; Kelas</b><br>
-  • 3 kolom: <b>NIS ; Nama Lengkap ; Kelas</b></p>
+  • 3 kolom: <b>NIS ; Nama Lengkap ; Kelas</b><br>
+  • 6 kolom (dengan No. Peserta): <b>NIS ; NISN ; Nama Lengkap ; Kelas ; L/P ; No. Peserta</b></p>
   <textarea class="inp" id="bulkText" rows="6" placeholder="252609001;0081234501;Ahmad Fauzan;9A;L&#10;252609002;0081234502;Siti Nurhaliza;9A;P"></textarea>
   <div id="bulkPreview" style="margin-top:10px"></div>
   <div class="macts"><button type="button" class="btn ghost" data-act="closeModal">Batal</button><button type="button" class="btn" id="bulkSaveBtn" data-act="bulkSave" disabled>Simpan Peserta</button></div>`, true);
@@ -4400,7 +5007,7 @@ function pgMaster() {
     const rows = mapelSorted().filter(m => matchQ([m.nama, m.kkm])), pg = paginate(rows, 'mapel', 15);
     return head('Korektor & Mata Pelajaran', 'Kelola daftar mata pelajaran, KKM default, dan persentase progres koreksi',
       isAdmin() ? `<button class="btn ghost" data-act="mapelBulk">${ic('clipboard-paste', 16)}Input Massal</button><label class="btn ghost">${ic('upload', 16)}Impor CSV<input type="file" accept=".csv,.txt" hidden data-bind="mapelCsv"></label><button class="btn" data-act="mapelForm">${ic('plus', 16)}Tambah Mapel</button>` : '') +
-      tabs +
+      tabs + mapelLjkNote() +
       `<div class="tw"><table><thead><tr><th>No</th><th>Nama Mata Pelajaran</th><th>KKM Default</th><th>Jumlah Paket</th><th>Progres Koreksi</th>${isAdmin() ? '<th></th>' : ''}</tr></thead><tbody>${pg.rows.map((m, i) => {
         const mapelJadwals = D().jadwal.filter(j => (j.nama_ujian || '').trim().toLowerCase() === (m.nama || '').trim().toLowerCase());
         const totalTarget = mapelJadwals.reduce((sum, j) => sum + pesertaJadwal(j).length, 0);
@@ -4491,13 +5098,14 @@ function parseSiswaRow(cols) {
   const isGender = v => /^(l|p|laki-laki|perempuan|laki|wanita|pria)$/i.test(String(v || '').trim());
   const normGender = v => /^(p|perempuan|wanita)/i.test(String(v || '').trim()) ? 'P' : 'L';
 
-  let nis = '', nisn = '', nama = '', kelas = '', jk = 'L';
+  let nis = '', nisn = '', nama = '', kelas = '', jk = 'L', noPes = '';
   if (r.length >= 5) {
     nis = r[0];
     nisn = r[1];
     nama = r[2];
     kelas = r[3];
     jk = normGender(r[4]);
+    if (r.length >= 6) noPes = r[5];
   } else if (r.length === 4) {
     if (isGender(r[3])) {
       nis = r[0];
@@ -4521,7 +5129,7 @@ function parseSiswaRow(cols) {
   }
 
   if (!nis || !nama || !kelas) return null;
-  return { nis, nisn, nama, kelas, jenis_kelamin: jk, aktif: true };
+  return { nis, nisn, no_peserta: noPesKey(String(noPes).replace(/\s/g, '')), nama, kelas, jenis_kelamin: jk, aktif: true };
 }
 
 function updateBulkPreview(text) {
@@ -4529,9 +5137,10 @@ function updateBulkPreview(text) {
   const kind = S.ui.bulk.kind;
   const raw = parseDelimitedText(text);
   let valid = [];
-  let skippedDup = 0;
+  let skippedDup = 0, dupNp = 0;
 
   if (kind === 'siswa') {
+    const existingNp = new Set(D().siswa.map(s => noPesKey(s.no_peserta)).filter(Boolean));
     const existingNis = new Set(D().siswa.map(s => String(s.nis || '').trim().toLowerCase()));
     const seenNis = new Set();
     raw.forEach(cols => {
@@ -4543,6 +5152,10 @@ function updateBulkPreview(text) {
         return;
       }
       seenNis.add(key);
+      if (parsed.no_peserta) {
+        if (existingNp.has(parsed.no_peserta)) { parsed.no_peserta = ''; dupNp++; }
+        else existingNp.add(parsed.no_peserta);
+      }
       valid.push(parsed);
     });
   } else if (kind === 'guru') {
@@ -4569,6 +5182,7 @@ function updateBulkPreview(text) {
 
   S.ui.bulk.rows = valid;
   S.ui.bulk.skippedDup = skippedDup;
+  S.ui.bulk.dupNp = dupNp;
 
   const btn = $('#bulkSaveBtn');
   if (btn) {
@@ -4584,6 +5198,7 @@ function updateBulkPreview(text) {
   const sample = valid.slice(0, 6);
   prev.innerHTML = `
     ${skippedDup ? `<div class="warn" style="margin-bottom:6px">${skippedDup} baris dilewati karena NIS / Username / Nama sudah terdaftar atau duplikat.</div>` : ''}
+    ${dupNp ? `<div class="warn" style="margin-bottom:6px">${dupNp} No. Peserta dikosongkan karena sudah dipakai peserta lain (bisa diisi ulang lewat edit data).</div>` : ''}
     ${valid.length ? `<div class="info" style="margin-bottom:6px">Terdeteksi <b>${valid.length}</b> baris baru siap disimpan (pratinjau ${sample.length} pertama):</div>
     <div style="font-size:12px;background:var(--bg);padding:8px 12px;border-radius:12px;border:1px solid var(--line);display:grid;gap:3px">
       ${sample.map((r, i) => `<div><b>${i + 1}.</b> ${esc(Object.values(r).filter(v => typeof v !== 'boolean' && v !== '').join(' • '))}</div>`).join('')}
@@ -4663,6 +5278,7 @@ const FIRESTORE_SCHEMA_TEXT = `RINGKASAN SKEMA KOLEKSI DATABASE FIRESTORE (PROJE
    - show_ttd_siswa (boolean)        : Tampilkan kotak TTD siswa di bawah LJK
    - show_nilai_guru (boolean)       : Tampilkan kotak pengisian nilai manual guru di bawah LJK
    - kota, kepala_sekolah, nip_kepala (string), kkm_default (number)
+   - ljk_no_digits (number)          : Jumlah digit No. Peserta pada LJK (2-12, bawaan 10)
 
 2. Koleksi: users (Akun Guru / Korektor)
    - nip (string)                    : NIP guru/korektor
@@ -4680,6 +5296,7 @@ const FIRESTORE_SCHEMA_TEXT = `RINGKASAN SKEMA KOLEKSI DATABASE FIRESTORE (PROJE
 4. Koleksi: peserta_ujian (Data Siswa & Kelas)
    - nis (string)                    : Nomor Induk Siswa (unik)
    - nisn (string)                   : Nomor Induk Siswa Nasional
+   - no_peserta (string)             : Nomor peserta ujian (angka, unik, dibaca otomatis dari LJK)
    - nama (string)                   : Nama lengkap peserta didik
    - kelas (string)                  : Kode kelas (mis. 9A, 8C)
    - jenis_kelamin (string)          : 'L' atau 'P'
@@ -4856,8 +5473,10 @@ function pgPengaturan() {
           </div>
         </div>
 
+        ${omrSettingsCard()}
+
         <div class="card">
-          <h3>3. Opsi Bagian Bawah LJK & Pengesahan Rekap Nilai</h3>
+          <h3>4. Opsi Bagian Bawah LJK & Pengesahan Rekap Nilai</h3>
           <div class="fg" style="margin-bottom:10px">
             <label class="sw-row" style="margin:0;cursor:pointer">
               <div>
@@ -5384,7 +6003,7 @@ function loginView() {
           <p>${esc(set.login_subtitle || DEFAULT_SETTINGS.login_subtitle)}</p>
 
           <div class="login-art">
-            <svg viewBox="0 0 180 110" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+            <svg viewBox="0 0 180 110" width="100%" style="height:auto" xmlns="http://www.w3.org/2000/svg">
               <rect x="6" y="6" width="168" height="98" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="2"/>
               <rect x="20" y="18" width="54" height="8" rx="4" fill="#CBD5E1"/>
               <rect x="20" y="32" width="36" height="6" rx="3" fill="#E2E8F0"/>
@@ -5655,8 +6274,6 @@ $('#ljkApp').addEventListener('click', async e => {
       ];
       S.ui.studio.maxPg = j.jumlah_soal;
       S.ui.studio.opsi = j.jumlah_opsi;
-      S.ui.studio.esaiOn = j.jumlah_esai > 0;
-      S.ui.studio.esaiCount = Math.max(3, j.jumlah_esai || 5);
     }
     S.ui.studio.open = true;
     $('#studioSlot').innerHTML = renderStudioOverlay();
@@ -5694,9 +6311,16 @@ $('#ljkApp').addEventListener('click', async e => {
     if (ab) ab.textContent = S.ui.autoCap ? 'Auto-ambil: ON' : 'Auto-ambil: OFF';
   }
   else if (act === 'simScan') simulateScan();
+  else if (act === 'soundToggle') {
+    SND.on = !SND.on;
+    try { localStorage.setItem('ljk_sound', SND.on ? '1' : '0'); } catch (e) { }
+    if (SND.on) playScanSound(true);
+    renderScanLeft();
+  }
   else if (act === 'scanBub') {
     const q = +b.dataset.q, L = b.dataset.l;
     S.scanR.answers[q] = S.scanR.answers[q] === L ? '' : L;
+    S.scanR.edited = true;
     markDirty();
     refreshResult();
   }
@@ -5748,8 +6372,13 @@ $('#ljkApp').addEventListener('click', async e => {
   else if (act === 'mapelBulk') mapelBulkModal();
   else if (act === 'siswaForm') siswaForm(b.dataset.id);
   else if (act === 'siswaBulk') siswaBulkModal();
+  else if (act === 'siswaNoAuto') await autoFillNoPeserta();
+  else if (act === 'jdXlsxDown') await jadwalDownload(false);
+  else if (act === 'jdXlsxTpl') await jadwalDownload(true);
+  else if (act === 'jdImportDo') await jadwalImportDo();
+  else if (act === 'siswaNoPrint') printNoPesertaList();
   else if (act === 'bulkSave') await saveBulkRows();
-  else if (act === 'siswaTpl') download('template_peserta.csv', 'nis;nisn;nama;kelas;jenis_kelamin\n252609001;0081234501;Ahmad Fauzan;9A;L\n252609002;0081234502;Siti Nurhaliza;9A;P\n');
+  else if (act === 'siswaTpl') download('template_peserta.csv', siswaTemplateCsv());
   else if (act === 'jadwalForm') jadwalForm(b.dataset.id);
 
   else if (act === 'toggleFormKelas') {
@@ -5895,8 +6524,11 @@ $('#ljkApp').addEventListener('click', async e => {
     }, null, 2), 'application/json');
   }
   else if (act === 'del') {
-    if (!(await confirmBox('Data yang dihapus tidak dapat dikembalikan. Lanjutkan?'))) return;
     const { k, id } = b.dataset;
+    const delMsg = k === 'mapel'
+      ? 'Data yang dihapus tidak dapat dikembalikan. Menghapus mata pelajaran juga dapat menggeser urutan bulatan mapel pada LJK yang sudah dicetak. Lanjutkan?'
+      : 'Data yang dihapus tidak dapat dikembalikan. Lanjutkan?';
+    if (!(await confirmBox(delMsg))) return;
     const ok = await guard(async () => { await dbDelete(k, id); await reload([k, 'hasil']); return true; }, 'Menghapus data…');
     if (ok) { toast('Data dihapus'); renderView(); }
   }
@@ -5947,6 +6579,12 @@ $('#ljkApp').addEventListener('change', async e => {
   else if (b === 'kelasF') { S.ui.kelasF = el.value; S.ui.pg.siswa = 1; renderView(); }
   else if (b === 'pgSize') { S.ui.pgSize[el.dataset.k] = +el.value; S.ui.pg[el.dataset.k] = 1; renderView(); }
   else if (b === 'scanJ') {
+    if (S.scanR?.bin && !S.scanR.edited) {
+      S.ui.scanJ = el.value; S.ui.scanKelas = '';
+      rereadScanForPaket();
+      renderView();
+      return;
+    }
     if (!(await guardLeave())) { el.value = S.ui.scanJ; return; }
     S.ui.scanJ = el.value; S.ui.scanKelas = ''; S.ui.scanSiswa = ''; S.scanR = null; renderView();
   }
@@ -5979,23 +6617,34 @@ $('#ljkApp').addEventListener('change', async e => {
   else if (b === 'studioCols') { S.ui.studio.cols = Math.max(1, Math.min(5, +el.value || 5)); $('#studioSlot').innerHTML = renderStudioOverlay(); }
   else if (b === 'studioRows') { S.ui.studio.rows = Math.max(1, Math.min(25, +el.value || 10)); $('#studioSlot').innerHTML = renderStudioOverlay(); }
   else if (b === 'studioMaxPg') { S.ui.studio.maxPg = Math.max(1, Math.min(50, +el.value || 50)); $('#studioSlot').innerHTML = renderStudioOverlay(); }
-  else if (b === 'studioEsaiOn') { S.ui.studio.esaiOn = el.checked; $('#studioSlot').innerHTML = renderStudioOverlay(); }
-  else if (b === 'studioEsaiCount') { S.ui.studio.esaiCount = Math.max(1, Math.min(15, +el.value || 5)); $('#studioSlot').innerHTML = renderStudioOverlay(); }
 
   else if (b === 'rkJ') { S.ui.rekap.j = el.value; S.ui.rekap.kelas = ''; S.ui.pg.rekap = 1; renderView(); }
   else if (b === 'rkKelas') { S.ui.rekap.kelas = el.value; S.ui.rekap.siswa = ''; S.ui.pg.rekap = 1; renderView(); }
   else if (b === 'rkSiswa') { S.ui.rekap.siswa = el.value; renderView(); }
 
+  else if (b === 'jadwalXlsx') {
+    const f = el.files[0]; el.value = '';
+    if (!f) return;
+    const plan = await guard(() => jadwalReadFile(f), 'Membaca file Excel…');
+    if (!plan) return;
+    if (plan.error) return toast(plan.error, 'err', 6000);
+    jadwalImportModal(plan);
+  }
   else if (b === 'siswaCsv') {
     const f = el.files[0]; el.value = '';
     if (!f) return;
     const raw = parseDelimitedText(await f.text());
     const existingNis = new Set(D().siswa.map(s => String(s.nis || '').trim().toLowerCase()));
     const rows = [];
+    const existingNp = new Set(D().siswa.map(s => noPesKey(s.no_peserta)).filter(Boolean));
     raw.forEach(cols => {
       const p = parseSiswaRow(cols);
       if (p && !existingNis.has(p.nis.toLowerCase())) {
         existingNis.add(p.nis.toLowerCase());
+        if (p.no_peserta) {
+          if (existingNp.has(p.no_peserta)) p.no_peserta = '';
+          else existingNp.add(p.no_peserta);
+        }
         rows.push(p);
       }
     });
@@ -6040,6 +6689,8 @@ $('#ljkApp').addEventListener('change', async e => {
     if (ok) { toast('Data operasional berhasil dipulihkan'); renderView(); }
   }
 });
+
+['pointerdown', 'keydown', 'touchstart'].forEach(ev => document.addEventListener(ev, () => { if (!SND.ctx) sndCtx(); }, { passive: true }));
 
 $('#ljkApp').addEventListener('paste', e => {
   if (e.target.id === 'bulkText') {
@@ -6143,7 +6794,11 @@ $('#ljkApp').addEventListener('submit', async e => {
     if (ok) { toast('Mata pelajaran tersimpan'); closeModal(); renderView(); }
   }
   else if (kind === 'siswa') {
-    const row = { nis: v.nis.trim(), nisn: v.nisn.trim(), nama: v.nama.trim(), kelas: v.kelas.trim(), jenis_kelamin: v.jenis_kelamin, aktif: !!v.aktif };
+    const npRaw = String(v.no_peserta || '').trim(), nDig = ljkDigits();
+    if (npRaw && (!/^\d+$/.test(npRaw) || npRaw.length > nDig)) return toast(`No. Peserta harus berupa angka, maksimal ${nDig} digit (sesuai Pengaturan LJK).`, 'err', 4500);
+    const npKey = npRaw ? noPesKey(npRaw) : '';
+    if (npKey && D().siswa.some(s => s.id !== v.id && noPesKey(s.no_peserta) === npKey)) return toast(`No. Peserta ${npKey} sudah dipakai peserta lain.`, 'err', 4500);
+    const row = { nis: v.nis.trim(), nisn: v.nisn.trim(), no_peserta: npKey, nama: v.nama.trim(), kelas: v.kelas.trim(), jenis_kelamin: v.jenis_kelamin, aktif: !!v.aktif };
     const ok = await guard(async () => {
       if (v.id) await dbUpdate('siswa', v.id, row);
       else await dbInsert('siswa', [row]);
@@ -6245,10 +6900,15 @@ $('#ljkApp').addEventListener('submit', async e => {
       kota: v.kota.trim(),
       kepala_sekolah: v.kepala_sekolah.trim(),
       nip_kepala: v.nip_kepala.trim(),
-      kkm_default: +v.kkm_default
+      kkm_default: +v.kkm_default,
+      ljk_no_digits: Math.max(OMR.MIN_DIGITS, Math.min(OMR.MAX_DIGITS, Math.round(Number(v.ljk_no_digits)) || 10))
     };
     const ok = await guard(async () => { await dbSetSettings(patch); await reload(['settings']); return true; }, 'Menyimpan kop surat & LJK…');
-    if (ok) { clearDirty(); toast('Pengaturan kop surat & LJK tersimpan'); render(); }
+    if (ok) {
+      clearDirty(); toast('Pengaturan kop surat & LJK tersimpan'); render();
+      const badNp = D().siswa.filter(s => s.no_peserta && !noPesKey(s.no_peserta)).length;
+      if (badNp) toast(`${badNp} peserta memiliki No. Peserta melebihi ${ljkDigits()} digit. Perbaiki di menu Peserta & Kelas.`, 'err', 6000);
+    }
   }
   else if (kind === 'confirmReset') {
     await executeResetSystem(v.admin_pass);
